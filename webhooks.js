@@ -80,49 +80,65 @@ router.post('/razorpay', async (req, res) => {
             plan_name = EXCLUDED.plan_name,
             credits_balance = subscriptions.credits_balance + EXCLUDED.credits_balance,
             renewal_date = EXCLUDED.renewal_date;
-        `;
-        await db.query(upsertQuery, [clientEmail, planName, 'Monthly Recurring', formattedRenewal, creditsToAdd]);
-
-        await db.query(
-          `INSERT INTO activity_logs (user_email, contact, channels, outcome, created_at)
-           VALUES ($1, $2, 'Razorpay Payment Captured', 'SUBSCRIPTION ACTIVE', NOW());`,
-          [clientEmail, payment.contact || '+1 (555) 019-2831']
-        );
-      }
-
-      console.log(`[PAYMENT SUCCESS] Auto-activated ${planName} (${creditsToAdd} Credits) for: ${clientEmail}`);
-    }
-
-    res.status(200).json({ status: 'ok' });
-  } catch (err) {
-    console.error('[RAZORPAY WEBHOOK ERROR]', err);
-    res.status(500).json({ error: err.message });
+        `;function verifyVapiWebhook(req) {
+  const secret = process.env.VAPI_WEBHOOK_SECRET;
+  if (!secret) {
+    console.error('[VAPI WEBHOOK] VAPI_WEBHOOK_SECRET is not set in environment variables.');
+    return false;
   }
-});
 
-// ============================================================================
-// 2. VAPI END-OF-CALL WEBHOOK ENDPOINT
-// ============================================================================
+  const headerSecret =
+    req.headers['x-vapi-secret'] ||
+    (req.headers['authorization'] && req.headers['authorization'].startsWith('Bearer ')
+      ? req.headers['authorization'].slice(7).trim()
+      : null);
+
+  if (headerSecret) {
+    const secretBuf = Buffer.from(secret, 'utf8');
+    const headerBuf = Buffer.from(String(headerSecret), 'utf8');
+    if (secretBuf.length === headerBuf.length && crypto.timingSafeEqual(secretBuf, headerBuf)) {
+      return true;
+    }
+  }
+
+  const signature = req.headers['x-vapi-signature'];
+  if (signature) {
+    const rawBody = JSON.stringify(req.body);
+    const expectedSig = crypto
+      .createHmac('sha256', secret)
+      .update(rawBody)
+      .digest('hex');
+
+    const expectedBuf = Buffer.from(expectedSig, 'utf8');
+    const receivedBuf = Buffer.from(String(signature), 'utf8');
+    if (expectedBuf.length === receivedBuf.length && crypto.timingSafeEqual(expectedBuf, receivedBuf)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 router.post('/vapi', async (req, res) => {
   try {
+    if (!verifyVapiWebhook(req)) {
+      console.warn('[VAPI WEBHOOK] Unauthorized webhook attempt blocked.');
+      return res.status(401).json({ error: 'Unauthorized webhook signature or secret' });
+    }
+
     const payload = req.body;
     const message = payload.message || payload;
 
-    // We only process when the call actually ends
     if (message.type === 'end-of-call-report' || message.status === 'ended') {
       const call = message.call || {};
       const customer = call.customer || {};
-      
-     
-          // Extract call duration safely without crashing
+
       let durationSeconds = 0;
-      
-      // Explicitly check message.duration first, as Vapi often hides the "2:39" string here
-      const raw = message.duration || message.durationSeconds || call.duration || payload.duration || payload.call_length || "0";
+      const raw = message.duration || message.durationSeconds || call.duration || payload.duration || payload.call_length || '0';
 
       if (typeof raw === 'string' && raw.includes(':')) {
         const parts = raw.split(':');
-        durationSeconds = (parseInt(parts[0] || 0) * 60) + parseInt(parts[1] || 0);
+        durationSeconds = (parseInt(parts[0] || 0, 10) * 60) + parseInt(parts[1] || 0, 10);
       } else if (call.startedAt && call.endedAt) {
         const start = new Date(call.startedAt).getTime();
         const end = new Date(call.endedAt).getTime();
@@ -132,22 +148,19 @@ router.post('/vapi', async (req, res) => {
       }
 
       if (!durationSeconds || Number.isNaN(durationSeconds)) {
-        let num = parseFloat(raw) || 0;
+        const num = parseFloat(raw) || 0;
         durationSeconds = (num > 0 && num < 20 && String(raw).includes('.')) ? num * 60 : num;
       }
 
-      // ABSOLUTE SAFETY CHECK: Force into a clean integer so the database never crashes
       durationSeconds = Math.max(0, Math.round(Number(durationSeconds) || 0));
 
       const callerPhone = customer.number || message.customer?.number || 'Unknown Caller';
-      // Get the client email associated with this phone line (or default fallback)
       const clientEmail = (
-        call.assistant?.metadata?.clientEmail || 
-        payload.clientEmail || 
+        call.assistant?.metadata?.clientEmail ||
+        payload.clientEmail ||
         'rangeshmishra9@gmail.com'
       ).toLowerCase().trim();
 
-      // Log into activity_logs
       const outcome = message.analysis?.summary || 'Call Completed by Voice AI';
       const createdAt = new Date().toISOString();
 
@@ -167,7 +180,6 @@ router.post('/vapi', async (req, res) => {
         });
       }
 
-      // Execute credit deduction using our tiered rules (5 credits <=25s, 25 credits base, pro-rated beyond)
       const deductionResult = await deductClientCredits(clientEmail, 'VOICE_CALL', {
         durationSeconds: durationSeconds,
         phone: callerPhone
@@ -176,12 +188,30 @@ router.post('/vapi', async (req, res) => {
       console.log(`[VAPI CALL PROCESSED] Duration: ${durationSeconds}s | Caller: ${callerPhone} | Deduction:`, deductionResult);
     }
 
-    // Always return 200 OK so the provider knows the message was delivered
-    res.status(200).json({ received: true });
+    return res.status(200).json({ received: true });
   } catch (err) {
     console.error('[VAPI WEBHOOK ERROR]', err);
-    res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: err.message });
   }
 });
 
 module.exports = router;
+        await db.query(upsertQuery, [clientEmail, planName, 'Monthly Recurring', formattedRenewal, creditsToAdd]);
+
+        await db.query(
+          `INSERT INTO activity_logs (user_email, contact, channels, outcome, created_at)
+           VALUES ($1, $2, 'Razorpay Payment Captured', 'SUBSCRIPTION ACTIVE', NOW());`,
+          [clientEmail, payment.contact || '+1 (555) 019-2831']
+        );
+      }
+
+      console.log(`[PAYMENT SUCCESS] Auto-activated ${planName} (${creditsToAdd} Credits) for: ${clientEmail}`);
+    }
+
+    res.status(200).json({ status: 'ok' });
+  } catch (err) {
+    console.error('[RAZORPAY WEBHOOK ERROR]', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
