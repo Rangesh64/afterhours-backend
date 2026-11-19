@@ -38,8 +38,8 @@ router.post('/razorpay', async (req, res) => {
       renewalDate.setDate(renewalDate.getDate() + 30);
       const formattedRenewal = renewalDate.toISOString().split('T')[0];
 
-      const planName = amount >= 20000 
-        ? 'Enterprise Scale' 
+      const planName = amount >= 20000
+        ? 'Enterprise Scale'
         : (amount >= 10000 ? 'Growth Pro' : 'Starter Mesh');
 
       let creditsToAdd = 5000;
@@ -207,3 +207,4 @@ router.post('/vapi', async (req, res) => {
 });
 
 module.exports = router;
+
