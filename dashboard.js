@@ -248,7 +248,6 @@ router.get('/data', async (req, res) => {
 
     const computedTotalLeads = logsData.length > 0 ? logsData.length : (voiceRows.length + whatsappRows.length);
     const computedActiveIntercepts = logsData.length > 0 ? logsData.length : voiceRows.length;
-    const computedPipelineValue = computedTotalLeads * 250;
 
     let computedRecentIntercepts = logsData;
     if (computedRecentIntercepts.length === 0 && voiceRows.length > 0) {
@@ -289,7 +288,6 @@ router.get('/data', async (req, res) => {
       role: verifiedUser.role,
       totalLeads: computedTotalLeads,
       activeIntercepts: computedActiveIntercepts,
-      pipelineValue: computedPipelineValue,
       inquiriesIntercepted: voiceRows.length,
       whatsappDispatched: whatsappRows.length,
       emailDispatched: emailRows.length,
@@ -538,3 +536,4 @@ router.post('/calls/log', async (req, res) => {
 });
 
 module.exports = router;
+

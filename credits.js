@@ -2,11 +2,7 @@ const db = require('./db');
 
 const MINIMUM_ACTIVE_THRESHOLD = 20;
 
-/**
- * Calculates credit cost for voice call duration:
- * - <= 20 seconds: 5 Credits (Fast drop / wrong number)
- * - > 20 seconds: 25 Credits per minute block (e.g., 21s-60s = 25 credits, 61s-120s = 50 credits)
- */
+// Calls over 20 seconds are billed in whole 60-second blocks.
 function calculateVoiceCallCredits(durationSeconds) {
   const duration = Math.max(0, parseInt(durationSeconds, 10) || 0);
 
@@ -14,15 +10,10 @@ function calculateVoiceCallCredits(durationSeconds) {
     return 5;
   }
 
-  // Billed at 25 credits per 60-second block once past the 20s mark
   const billedMinutes = Math.ceil(duration / 60);
   return billedMinutes * 25;
 }
 
-/**
- * Verifies whether a client has sufficient balance (at least 20 credits)
- * to initiate any voice call, WhatsApp flow, or lead service.
- */
 async function hasActiveServiceAccess(userEmail) {
   const email = (userEmail || '').toLowerCase().trim();
   if (!email) return false;
@@ -48,17 +39,12 @@ async function hasActiveServiceAccess(userEmail) {
   return balance >= MINIMUM_ACTIVE_THRESHOLD;
 }
 
-/**
- * Deducts credits atomically.
- * Automatically halts any deduction if credits_balance drops below 20.
- */
 async function deductClientCredits(userEmail, actionType, meta = {}) {
   const email = (userEmail || '').toLowerCase().trim();
   if (!email) {
     throw new Error('userEmail is required for credit deduction');
   }
 
-  // 1. Check if user meets the minimum 20 credit safety threshold
   const canOperate = await hasActiveServiceAccess(email);
   if (!canOperate) {
     return {
@@ -100,7 +86,7 @@ async function deductClientCredits(userEmail, actionType, meta = {}) {
 
   let deductionResult = null;
 
-  // 2. Execute Atomic Stored Function in PostgreSQL / Supabase
+  // The database function applies the credit deduction.
   if (db && db.rpc) {
     const { data, error } = await db.rpc('deduct_credits', {
       p_user_email: email,
@@ -122,7 +108,6 @@ async function deductClientCredits(userEmail, actionType, meta = {}) {
     deductionResult = rows[0]?.result;
   }
 
-  // 3. Log entry to activity_logs with event_text included
   try {
     const logText = description || `Action: ${actionType} - Deducted ${amount} Credits`;
     const channels = meta.channels || (actionType === 'WHATSAPP_FLOW' ? 'WhatsApp Business' : 'Voice AI + WhatsApp');
@@ -165,3 +150,4 @@ module.exports = {
   deductClientCredits,
   MINIMUM_ACTIVE_THRESHOLD
 };
+
