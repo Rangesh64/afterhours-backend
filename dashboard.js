@@ -1,14 +1,13 @@
 const express = require('express');
 const router = express.Router();
 const https = require('https');
-const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const { google } = require('googleapis');
 const db = require('./db');
 const authRouter = require('./auth');
 const { deductClientCredits, hasActiveServiceAccess, MINIMUM_ACTIVE_THRESHOLD } = require('./credits');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_do_not_use_in_prod';
+const { verifyRequestUser, JWT_SECRET } = require('./request-auth');
 
 function extractSheetId(inputStr) {
   if (!inputStr) return '';
@@ -18,61 +17,6 @@ function extractSheetId(inputStr) {
     return match[1];
   }
   return trimmed;
-}
-
-async function verifyRequestUser(req) {
-  let token = req.cookies?.token || null;
-
-  if (!token && req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
-    const bearer = req.headers.authorization.slice(7).trim();
-    if (bearer && bearer !== 'undefined' && bearer !== 'null') {
-      token = bearer;
-    }
-  }
-
-  let decoded = null;
-  if (token) {
-    try {
-      decoded = jwt.verify(token, JWT_SECRET);
-    } catch (e) {
-      decoded = null;
-    }
-  }
-
-  const candidateEmail = (
-    decoded?.email ||
-    req.headers['x-user-email'] ||
-    req.query.email ||
-    ''
-  ).toLowerCase().trim();
-
-  if (!candidateEmail) {
-    return { email: '', role: 'client', isFounder: false, companyName: '' };
-  }
-
-  try {
-    const res = await db.query(
-      'SELECT id, email, company_name, subscription_tier, COALESCE(role, \'client\') AS role FROM clients WHERE LOWER(email) = LOWER($1) LIMIT 1',
-      [candidateEmail]
-    );
-
-    if (res.rows.length > 0) {
-      const userRow = res.rows[0];
-      const isFounderRole = String(userRow.role).toLowerCase() === 'founder';
-      return {
-        id: userRow.id,
-        email: userRow.email.toLowerCase().trim(),
-        companyName: userRow.company_name || 'AfterHours Partner',
-        tier: userRow.subscription_tier,
-        role: userRow.role,
-        isFounder: isFounderRole
-      };
-    }
-  } catch (err) {
-    console.warn('[USER VERIFY WARNING]', err.message);
-  }
-
-  return { email: candidateEmail, role: 'client', isFounder: false, companyName: 'AfterHours Partner' };
 }
 
 function getSheetsClient() {
@@ -140,11 +84,10 @@ function parseCSVText(text) {
 router.get('/status', async (req, res) => {
   try {
     const verifiedUser = await verifyRequestUser(req);
-    const userEmail = verifiedUser.email;
-
-    if (!userEmail) {
-      return res.status(400).json({ error: 'Client email is required' });
+    if (!verifiedUser) {
+      return res.status(401).json({ error: 'Unauthorized session' });
     }
+    const userEmail = verifiedUser.email;
 
     const isAllowed = await hasActiveServiceAccess(userEmail);
 
@@ -175,11 +118,10 @@ router.get('/data', async (req, res) => {
 
   try {
     const verifiedUser = await verifyRequestUser(req);
-    const userEmail = verifiedUser.email;
-
-    if (!userEmail) {
+    if (!verifiedUser) {
       return res.status(401).json({ error: 'Unauthorized session' });
     }
+    const userEmail = verifiedUser.email;
 
     let subData = null;
     let logsData = [];
@@ -314,9 +256,9 @@ router.get('/data', async (req, res) => {
 
 router.post('/admin/onboard', async (req, res) => {
   try {
-    const verifiedUser = await verifyRequestUser(req);
+    const verifiedUser = await verifyRequestUser(req, { bearerOnly: true });
 
-    if (!verifiedUser.isFounder) {
+    if (!verifiedUser?.isFounder) {
       return res.status(403).json({ error: 'Forbidden: Founder authorization required.' });
     }
 
@@ -461,6 +403,8 @@ router.post('/admin/onboard', async (req, res) => {
 
 router.post('/calls/log', async (req, res) => {
   try {
+    const verifiedUser = await verifyRequestUser(req, { bearerOnly: true });
+    if (!verifiedUser) return res.status(401).json({ error: 'Unauthorized session' });
     const {
       client_email,
       caller_phone,
@@ -476,6 +420,9 @@ router.post('/calls/log', async (req, res) => {
     }
 
     const email = client_email.toLowerCase().trim();
+    if (email !== verifiedUser.email) {
+      return res.status(403).json({ error: 'Forbidden client account' });
+    }
 
     const hasAccess = await hasActiveServiceAccess(email);
     if (!hasAccess) {

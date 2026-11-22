@@ -4,7 +4,7 @@ const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const db = require('./db');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_do_not_use_in_prod';
+const { JWT_SECRET } = require('./request-auth');
 
 function hashPassword(plainPassword) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -58,6 +58,7 @@ async function sendTransactionalEmail(toEmail, subject, htmlBody) {
 }
 
 router.post('/login', async (req, res) => {
+  if (!JWT_SECRET) return res.status(503).json({ error: 'Authentication is temporarily unavailable.' });
   const { email, password } = req.body;
 
   if (!email || !password) {
@@ -130,6 +131,7 @@ router.post('/login', async (req, res) => {
 });
 
 router.post('/forgot-password', async (req, res) => {
+  if (!JWT_SECRET) return res.status(503).json({ error: 'Authentication is temporarily unavailable.' });
   const { email } = req.body;
 
   if (!email) {
@@ -194,6 +196,7 @@ router.post('/forgot-password', async (req, res) => {
 });
 
 router.post('/reset-password', async (req, res) => {
+  if (!JWT_SECRET) return res.status(503).json({ error: 'Authentication is temporarily unavailable.' });
   const { email, otp, newPassword } = req.body;
 
   if (!email || !otp || !newPassword) {
@@ -289,3 +292,4 @@ router.post('/logout', (req, res) => {
 router.sendTransactionalEmail = sendTransactionalEmail;
 
 module.exports = router;
+
