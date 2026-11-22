@@ -9,12 +9,19 @@ const dashboardRoutes = require('./dashboard');
 const webhookRoutes = require('./webhooks');
 const paymentRoutes = require('./payment');
 const { deductClientCredits } = require('./credits');
+const { verifyRequestUser } = require('./request-auth');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 
+const allowedOrigins = new Set([
+  'https://www.afterhoursautomation.in',
+  'https://afterhoursautomation.in',
+  process.env.FRONTEND_ORIGIN
+].filter(Boolean));
+
 app.use(cors({
-  origin: true,
+  origin: (origin, callback) => callback(null, !origin || allowedOrigins.has(origin)),
   credentials: true
 }));
 app.use(express.json());
@@ -28,11 +35,18 @@ app.use('/api/payment', paymentRoutes);
 app.post('/api/credits/deduct', async (req, res) => {
   const { userEmail, actionType, meta } = req.body;
 
+  const verifiedUser = await verifyRequestUser(req, { bearerOnly: true });
+  if (!verifiedUser) return res.status(401).json({ error: 'Unauthorized session' });
+
   if (!userEmail || !actionType) {
     return res.status(400).json({
       success: false,
       message: 'userEmail and actionType are required'
     });
+  }
+
+  if (String(userEmail).trim().toLowerCase() !== verifiedUser.email) {
+    return res.status(403).json({ error: 'Forbidden client account' });
   }
 
   const result = await deductClientCredits(userEmail, actionType, meta);
