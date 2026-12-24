@@ -1,10 +1,10 @@
 const express = require('express');
 const router = express.Router();
-const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const db = require('./db');
 
-const { JWT_SECRET } = require('./request-auth');
+const { JWT_SECRET, verifyRequestUser } = require('./request-auth');
+const { cookieOptions, enforceAttempts, issueSession } = require('./portal-security');
 
 function hashPassword(plainPassword) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -35,9 +35,9 @@ function hashOTP(otpCode) {
 
 async function sendTransactionalEmail(toEmail, subject, htmlBody) {
   const webhookUrl = process.env.MAIL_WEBHOOK_URL;
-  const webhookSecret = process.env.MAIL_WEBHOOK_SECRET || 'afterhours_mail_bridge_2026';
+  const webhookSecret = process.env.MAIL_WEBHOOK_SECRET;
 
-  if (!webhookUrl) {
+  if (!webhookUrl || !webhookSecret) {
     console.warn('[EMAIL BRIDGE] MAIL_WEBHOOK_URL is not configured in environment variables.');
     return false;
   }
@@ -57,11 +57,11 @@ async function sendTransactionalEmail(toEmail, subject, htmlBody) {
   return Boolean(result && result.success);
 }
 
-router.post('/login', async (req, res) => {
+router.post('/login', enforceAttempts('login', 10, 15), async (req, res) => {
   if (!JWT_SECRET) return res.status(503).json({ error: 'Authentication is temporarily unavailable.' });
   const { email, password } = req.body;
 
-  if (!email || !password) {
+  if (typeof password !== 'string' || !password || password.length > 128) {
     return res.status(400).json({ error: 'Email and password are required.' });
   }
 
@@ -94,24 +94,7 @@ router.post('/login', async (req, res) => {
       await db.query('UPDATE clients SET password_hash = $1 WHERE id = $2', [upgradedHash, user.id]);
     }
 
-    const token = jwt.sign(
-      {
-        userId: user.id,
-        email: user.email,
-        companyName: user.company_name,
-        tier: user.subscription_tier,
-        role: user.role
-      },
-      JWT_SECRET,
-      { expiresIn: '7d' }
-    );
-
-    res.cookie('token', token, {
-      httpOnly: true,
-      secure: true,
-      sameSite: 'none',
-      maxAge: 7 * 24 * 60 * 60 * 1000
-    });
+    const token = await issueSession(user, res, JWT_SECRET);
 
     return res.status(200).json({
       message: 'Authentication successful',
@@ -130,7 +113,7 @@ router.post('/login', async (req, res) => {
   }
 });
 
-router.post('/forgot-password', async (req, res) => {
+router.post('/forgot-password', enforceAttempts('forgot-password', 3, 30), async (req, res) => {
   if (!JWT_SECRET) return res.status(503).json({ error: 'Authentication is temporarily unavailable.' });
   const { email } = req.body;
 
@@ -138,6 +121,7 @@ router.post('/forgot-password', async (req, res) => {
     return res.status(400).json({ error: 'Please enter your registered email address.' });
   }
 
+  const resetResponse = { success: true, message: 'If the address is registered, a verification code will be sent.' };
   try {
     const cleanEmail = email.trim().toLowerCase();
     const userQuery = await db.query(
@@ -146,7 +130,7 @@ router.post('/forgot-password', async (req, res) => {
     );
 
     if (userQuery.rows.length === 0) {
-      return res.status(404).json({ error: 'No client account found with that email address.' });
+      return res.status(200).json(resetResponse);
     }
 
     const user = userQuery.rows[0];
@@ -181,30 +165,24 @@ router.post('/forgot-password', async (req, res) => {
       htmlBody
     );
 
-    if (!emailSent) {
-      return res.status(500).json({ error: 'Unable to send verification email. Please verify MAIL_WEBHOOK_URL in Render.' });
-    }
-
-    return res.status(200).json({
-      success: true,
-      message: `A 6-digit verification code has been sent to ${user.email}.`
-    });
+    if (!emailSent) console.warn('[EMAIL BRIDGE] Verification delivery was not accepted.');
+    return res.status(200).json(resetResponse);
   } catch (error) {
     console.error('[FORGOT PASSWORD ERROR]', error);
-    return res.status(500).json({ error: 'Failed to process password reset request.' });
+    return res.status(200).json(resetResponse);
   }
 });
 
-router.post('/reset-password', async (req, res) => {
+router.post('/reset-password', enforceAttempts('reset-password', 5, 15), async (req, res) => {
   if (!JWT_SECRET) return res.status(503).json({ error: 'Authentication is temporarily unavailable.' });
   const { email, otp, newPassword } = req.body;
 
-  if (!email || !otp || !newPassword) {
+  if (typeof otp !== 'string' || !/^[0-9]{6}$/.test(otp) || typeof newPassword !== 'string') {
     return res.status(400).json({ error: 'Email, 6-digit code, and new password are required.' });
   }
 
-  if (String(newPassword).trim().length < 6) {
-    return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+  if (newPassword.trim().length < 12 || newPassword.length > 128) {
+    return res.status(400).json({ error: 'Password must be 12 to 128 characters long.' });
   }
 
   try {
@@ -215,17 +193,17 @@ router.post('/reset-password', async (req, res) => {
     );
 
     if (userQuery.rows.length === 0) {
-      return res.status(404).json({ error: 'Account not found.' });
+      return res.status(401).json({ error: 'Invalid or expired verification code.' });
     }
 
     const user = userQuery.rows[0];
 
     if (!user.otp_hash || !user.otp_expires_at) {
-      return res.status(400).json({ error: 'No active verification code found. Please request a new code.' });
+      return res.status(401).json({ error: 'Invalid or expired verification code.' });
     }
 
     if (new Date() > new Date(user.otp_expires_at)) {
-      return res.status(400).json({ error: 'Verification code has expired. Please request a new code.' });
+      return res.status(401).json({ error: 'Invalid or expired verification code.' });
     }
 
     const incomingOtpHash = hashOTP(otp);
@@ -233,34 +211,23 @@ router.post('/reset-password', async (req, res) => {
     const bufB = Buffer.from(incomingOtpHash, 'hex');
 
     if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
-      return res.status(401).json({ error: 'Invalid 6-digit verification code.' });
+      return res.status(401).json({ error: 'Invalid or expired verification code.' });
     }
 
     const hashedNewPassword = hashPassword(newPassword.trim());
 
-    await db.query(
-      'UPDATE clients SET password_hash = $1, otp_hash = NULL, otp_expires_at = NULL WHERE id = $2',
-      [hashedNewPassword, user.id]
+    const updated = await db.query(
+      `WITH changed AS (
+         UPDATE clients SET password_hash = $1, otp_hash = NULL, otp_expires_at = NULL
+         WHERE id = $2 AND otp_hash = $3 AND otp_expires_at > NOW() RETURNING id
+       ), revoked AS (
+         DELETE FROM portal_sessions WHERE client_id IN (SELECT id::text FROM changed)
+       ) SELECT id FROM changed`,
+      [hashedNewPassword, user.id, incomingOtpHash]
     );
+    if (!updated.rows.length) return res.status(401).json({ error: 'Invalid or expired verification code.' });
 
-    const token = jwt.sign(
-      {
-        userId: user.id,
-        email: user.email,
-        companyName: user.company_name,
-        tier: user.subscription_tier,
-        role: user.role
-      },
-      JWT_SECRET,
-      { expiresIn: '7d' }
-    );
-
-    res.cookie('token', token, {
-      httpOnly: true,
-      secure: true,
-      sameSite: 'none',
-      maxAge: 7 * 24 * 60 * 60 * 1000
-    });
+    const token = await issueSession(user, res, JWT_SECRET);
 
     return res.status(200).json({
       success: true,
@@ -280,12 +247,11 @@ router.post('/reset-password', async (req, res) => {
   }
 });
 
-router.post('/logout', (req, res) => {
-  res.clearCookie('token', {
-    httpOnly: true,
-    secure: true,
-    sameSite: 'none'
-  });
+router.post('/logout', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const user = await verifyRequestUser(req);
+  if (user) await db.query('DELETE FROM portal_sessions WHERE id = $1', [user.sessionId]);
+  res.clearCookie('token', cookieOptions);
   return res.status(200).json({ message: 'Logged out successfully' });
 });
 

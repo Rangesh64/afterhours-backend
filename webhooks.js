@@ -4,92 +4,20 @@ const crypto = require('crypto');
 const db = require('./db');
 const { deductClientCredits } = require('./credits');
 
+const { validateWebhookSignature } = require('razorpay/dist/utils/razorpay-utils');
+const { fulfillCapturedOrder } = require('./payment');
+
 router.post('/razorpay', async (req, res) => {
-  try {
-    const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
-    const signature = req.headers['x-razorpay-signature'];
-
-    if (!secret || !signature) {
-      return res.status(400).json({ status: 'Missing signature or secret configuration' });
-    }
-
-    const bodyData = JSON.stringify(req.body);
-    const expectedSignature = crypto
-      .createHmac('sha256', secret)
-      .update(bodyData)
-      .digest('hex');
-
-    const digestBuffer = Buffer.from(expectedSignature, 'utf8');
-    const signatureBuffer = Buffer.from(String(signature), 'utf8');
-
-    if (digestBuffer.length !== signatureBuffer.length || !crypto.timingSafeEqual(digestBuffer, signatureBuffer)) {
-      console.warn('[RAZORPAY WEBHOOK] Invalid signature match attempt.');
-      return res.status(400).json({ status: 'Invalid signature' });
-    }
-
-    const event = req.body.event;
-
-    if (event === 'payment.captured') {
-      const payment = req.body.payload.payment.entity;
-      const clientEmail = payment.email;
-      const amount = payment.amount / 100;
-
-      const renewalDate = new Date();
-      renewalDate.setDate(renewalDate.getDate() + 30);
-      const formattedRenewal = renewalDate.toISOString().split('T')[0];
-
-      const planName = amount >= 20000
-        ? 'Enterprise Scale'
-        : (amount >= 10000 ? 'Growth Pro' : 'Starter Mesh');
-
-      let creditsToAdd = 5000;
-      if (amount >= 20000) creditsToAdd = 20000;
-      else if (amount >= 10000) creditsToAdd = 10000;
-
-      if (db.from) {
-        await db.from('subscriptions').upsert({
-          user_email: clientEmail,
-          plan_name: planName,
-          billing_cycle: 'Monthly Recurring',
-          renewal_date: formattedRenewal,
-          days_remaining: 30,
-          capacity: 'Unlimited Multi-Channel Routes',
-          credits_balance: creditsToAdd
-        }, { onConflict: 'user_email' });
-
-        await db.from('activity_logs').insert({
-          user_email: clientEmail,
-          contact: payment.contact || '+1 (555) 019-2831',
-          channels: 'Razorpay Payment Captured',
-          outcome: 'SUBSCRIPTION ACTIVE'
-        });
-      } else if (db.query) {
-        const upsertQuery = `
-          INSERT INTO subscriptions (user_email, plan_name, billing_cycle, renewal_date, days_remaining, capacity, credits_balance)
-          VALUES ($1, $2, $3, $4, 30, 'Unlimited Multi-Channel Routes', $5)
-          ON CONFLICT (user_email)
-          DO UPDATE SET 
-            plan_name = EXCLUDED.plan_name,
-            credits_balance = subscriptions.credits_balance + EXCLUDED.credits_balance,
-            renewal_date = EXCLUDED.renewal_date;
-        `;
-        await db.query(upsertQuery, [clientEmail, planName, 'Monthly Recurring', formattedRenewal, creditsToAdd]);
-
-        await db.query(
-          `INSERT INTO activity_logs (user_email, contact, channels, outcome, created_at)
-           VALUES ($1, $2, 'Razorpay Payment Captured', 'SUBSCRIPTION ACTIVE', NOW());`,
-          [clientEmail, payment.contact || '+1 (555) 019-2831']
-        );
-      }
-
-      console.log(`[PAYMENT SUCCESS] Auto-activated ${planName} (${creditsToAdd} Credits) for: ${clientEmail}`);
-    }
-
-    return res.status(200).json({ status: 'ok' });
-  } catch (err) {
-    console.error('[RAZORPAY WEBHOOK ERROR]', err);
-    return res.status(500).json({ error: err.message });
+  const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+  const signature = req.headers['x-razorpay-signature'];
+  if (!secret || typeof signature !== 'string' || !/^[a-f0-9]{64}$/.test(signature) ||
+      !req.razorpayBody || !validateWebhookSignature(req.razorpayBody.toString('utf8'), signature, secret)) {
+    return res.status(400).json({ error: 'Invalid payment notification.' });
   }
+  if (req.body?.event !== 'payment.captured') return res.status(200).json({ status: 'ignored' });
+  const outcome = await fulfillCapturedOrder(req.body?.payload?.payment?.entity);
+  if (outcome === 'mismatch') return res.status(422).json({ status: 'unmatched_payment' });
+  return res.status(200).json({ status: outcome });
 });
 
 function verifyVapiWebhook(req) {
