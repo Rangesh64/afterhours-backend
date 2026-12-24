@@ -35,6 +35,7 @@ async function migrate() {
         AND table_name IN ('portal_sessions', 'portal_attempts', 'portal_payment_orders')
     `);
     if (rows[0].count !== 3) throw new Error('Portal migration verification failed.');
+    await client.query(fs.readFileSync(path.join(__dirname, '002_hosted_staging_fixtures.sql'), 'utf8'));
     await client.query('COMMIT');
     console.log('Hosted staging migration verified: 3 portal security tables.');
   } catch (error) {
