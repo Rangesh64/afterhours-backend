@@ -29,6 +29,7 @@ async function migrate() {
         user_email text, created_at timestamptz);
     `);
     await client.query(fs.readFileSync(path.join(__dirname, '001_portal_security.sql'), 'utf8'));
+    await client.query(fs.readFileSync(path.join(__dirname, '002_portal_table_access.sql'), 'utf8'));
     const { rows } = await client.query(`
       SELECT count(*)::integer AS count FROM information_schema.tables
       WHERE table_schema = 'public'
